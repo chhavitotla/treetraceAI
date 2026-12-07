@@ -161,7 +161,10 @@ def _condition_tokens(text: str) -> set[str]:
     words = re.findall(r"[a-z]+", text)
     aliases = {
         "restored": "restore", "restores": "restore", "restoration": "restore",
+        "reestablish": "restore", "reestablishes": "restore", "reestablished": "restore", "restoring": "restore",
         "noticed": "notice", "notices": "notice", "noticing": "notice",
+        "notification": "notice", "notifications": "notice", "awareness": "notice", "aware": "notice",
+        "action": "stop", "stops": "stop", "stopping": "stop",
         "fails": "fail", "failed": "fail", "failure": "fail",
         "succeeds": "succeed", "succeeded": "succeed", "successfully": "succeed",
     }
@@ -169,20 +172,20 @@ def _condition_tokens(text: str) -> set[str]:
 
 
 def _apply_explicit_if_clauses(functions: list[dict[str, Any]], source_text: str) -> None:
-    """Use unambiguous written if-clauses to correct model branch dependencies."""
+    """Use unambiguous written if/when clauses to correct model dependencies."""
     stop_words = {"a", "an", "the", "is", "are", "was", "were", "be", "been", "being", "of", "to", "and", "or", "both", "not", "if", "then", "per", "out"}
-    clauses = re.finditer(r"\bif\s+([^,;.!?]+),\s*([^.!?]+)", source_text, re.IGNORECASE)
+    clauses = re.finditer(r"\b(?:if|when)\s+([^,;.!?]+),\s*([^.!?]+)", source_text, re.IGNORECASE)
     for clause in clauses:
         condition_text, action_text = clause.group(1), clause.group(2)
         condition_tokens = _condition_tokens(condition_text) - stop_words
         action_tokens = _condition_tokens(action_text) - stop_words
-        state = "failure" if re.search(r"\b(?:not|fail(?:s|ed|ure)?|unable|cannot)\b", condition_text, re.IGNORECASE) else "success" if re.search(r"\b(?:succeed(?:s|ed)?|success|works?)\b", condition_text, re.IGNORECASE) else None
+        state = "failure" if re.search(r"\b(?:not|fail(?:s|ed|ure)?|unable|cannot)\b", condition_text, re.IGNORECASE) else "success" if re.search(r"\b(?:succeed(?:s|ed)?|success|works?|notice|notices|recognize|recognizes|restore|restores)\b", condition_text, re.IGNORECASE) else None
         if not condition_tokens or not action_tokens or state is None:
             continue
 
         def score(function: dict[str, Any], tokens: set[str]) -> int:
             name_tokens = _condition_tokens(str(function.get("name", ""))) - stop_words
-            return len((name_tokens & tokens) - {"operator", "function", "system"})
+            return len((name_tokens & tokens) - {"operator", "function", "system", "high", "temperature", "level", "pressure"})
 
         target_scores = [(score(function, action_tokens), function) for function in functions]
         target_scores.sort(key=lambda item: item[0], reverse=True)
@@ -195,6 +198,134 @@ def _apply_explicit_if_clauses(functions: list[dict[str, Any]], source_text: str
             continue
         subject = subject_scores[0][1]
         target["applies_when"] = [[{"function_id": subject["id"], "state": state}]]
+
+
+def _clean_duplicate_function_rows(result: dict[str, Any], functions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop model-created success/failure rows that duplicate a safety layer."""
+    canonical_by_key: dict[str, dict[str, Any]] = {}
+    id_map: dict[str, str] = {}
+    cleaned: list[dict[str, Any]] = []
+    for function in functions:
+        name = str(function.get("name", "")).strip()
+        key = re.sub(r"\s*\((?:success|failure|failed|succeeded)\)\s*$", "", name, flags=re.IGNORECASE)
+        key = re.sub(r"[^a-z0-9]+", "", key.lower())
+        if key in canonical_by_key:
+            id_map[str(function.get("id"))] = str(canonical_by_key[key].get("id"))
+            continue
+        function["name"] = re.sub(r"\s*\((?:success|failure|failed|succeeded)\)\s*$", "", name, flags=re.IGNORECASE).strip()
+        canonical_by_key[key] = function
+        cleaned.append(function)
+    if not id_map:
+        return cleaned
+    for function in cleaned:
+        for clause in function.get("applies_when", []) if isinstance(function.get("applies_when"), list) else []:
+            for condition in clause if isinstance(clause, list) else []:
+                if isinstance(condition, dict):
+                    condition["function_id"] = id_map.get(str(condition.get("function_id")), condition.get("function_id"))
+    classification = result.get("classification")
+    rules = classification.get("unsafe_branch_rules", []) if isinstance(classification, dict) else []
+    for rule in rules if isinstance(rules, list) else []:
+        if not isinstance(rule, dict):
+            continue
+        for key in ("all_failed_functions", "all_succeeded_functions"):
+            if isinstance(rule.get(key), list):
+                rule[key] = list(dict.fromkeys(id_map.get(str(fid), fid) for fid in rule[key]))
+        if isinstance(rule.get("when"), list):
+            for condition in rule["when"]:
+                if isinstance(condition, dict):
+                    condition["function_id"] = id_map.get(str(condition.get("function_id")), condition.get("function_id"))
+    return cleaned
+
+
+def _add_explicit_operator_notice(functions: list[dict[str, Any]], source_text: str) -> None:
+    """Restore a numeric operator-notice layer omitted by a local model."""
+    represented = any(
+        {"notice", "notification", "awareness", "recognition"} & _condition_tokens(str(function.get("name", "")))
+        for function in functions
+    )
+    if represented:
+        return
+    for sentence in re.split(r"(?<=[.!?])\s+", source_text):
+        tokens = _condition_tokens(sentence)
+        if "operator" not in tokens or "notice" not in tokens:
+            continue
+        values = _explicit_pfds(sentence)
+        if not values:
+            continue
+        name = "Operator notices high temperature"
+        # Position this layer at the point its explicit PFD appears in the prose.
+        sentence_start = source_text.find(sentence)
+        value_index = len(_explicit_pfds(source_text[:sentence_start]))
+        functions.insert(min(value_index, len(functions)), {
+            "id": "operator_notice_from_text",
+            "name": name,
+            "failure_probability_on_demand": values[-1],
+            "pfd_evidence": sentence.strip(),
+            "applies_when": [],
+        })
+        return
+
+
+def _repair_terminal_rules(result: dict[str, Any], functions: list[dict[str, Any]], source_text: str) -> None:
+    """Make branch rules agree with explicitly stated terminal conditions."""
+    classification = result.get("classification")
+    outcomes = result.get("outcomes", [])
+    if not isinstance(classification, dict):
+        return
+    rules = classification.get("unsafe_branch_rules", [])
+    if not isinstance(rules, list):
+        return
+    outcome_names = [str(item.get("name", "")) for item in outcomes if isinstance(item, dict) and item.get("unsafe") is True]
+    all_outcome_names = [str(item.get("name", "")) for item in outcomes if isinstance(item, dict)]
+    sentence_list = re.split(r"(?<=[.!?])\s+", source_text)
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        existing = str(rule.get("outcome", "")).casefold()
+        canonical = next((name for name in all_outcome_names if name.casefold() == existing), None)
+        if canonical:
+            rule["outcome"] = canonical
+        if rule.get("outcome") not in outcome_names:
+            continue
+        terminal_clause = None
+        for sentence in sentence_list:
+            has_outcome = bool(re.search(r"\b(?:unsafe\s+outcome|runaway|overflow|reactor\s+damage|damage|release|fire)\b", sentence, re.IGNORECASE))
+            if not has_outcome:
+                has_outcome = any(name and re.search(rf"\b{re.escape(name)}\b", sentence, re.IGNORECASE) for name in outcome_names)
+            trigger = re.search(r"\b(?:if|when|only\s+when)\b\s+(.+)$", sentence, re.IGNORECASE)
+            if has_outcome and trigger:
+                terminal_clause = trigger.group(1)
+        if not terminal_clause:
+            continue
+        clause_tokens = _condition_tokens(terminal_clause)
+        matched: list[str] = []
+        for function in functions:
+            name_tokens = _condition_tokens(str(function.get("name", "")))
+            meaningful = name_tokens - {"operator", "system", "function", "high", "temperature", "level", "the", "a", "an"}
+            if meaningful and meaningful & clause_tokens:
+                matched.append(str(function.get("id")))
+        if matched and re.search(r"\b(?:fail|fails|failed|failure|not|unable|cannot)\b", terminal_clause, re.IGNORECASE):
+            rule["all_failed_functions"] = list(dict.fromkeys(matched))
+            rule["all_succeeded_functions"] = []
+            # Do not keep model-generated branch restrictions absent from the
+            # explicitly stated terminal condition.
+            rule["when"] = []
+            # Drop model-invented prerequisites outside the terminal condition.
+            # A protection function named in the explicit unsafe combination
+            # must still be evaluated even if the model made it conditional on
+            # an unrelated upstream success state.
+            matched_set = set(matched)
+            for function in functions:
+                if function.get("id") not in matched_set:
+                    continue
+                clauses = function.get("applies_when", [])
+                prerequisites = {
+                    condition.get("function_id")
+                    for clause in clauses if isinstance(clause, list)
+                    for condition in clause if isinstance(condition, dict)
+                } if isinstance(clauses, list) else set()
+                if prerequisites - matched_set:
+                    function["applies_when"] = []
 
 
 def normalize_extraction(result: dict[str, Any], source_text: str) -> dict[str, Any]:
@@ -214,6 +345,12 @@ def normalize_extraction(result: dict[str, Any], source_text: str) -> dict[str, 
             if periodic:
                 interval = float(periodic.group(1))
                 initiating["frequency_per_year"] = (12.0 / interval) if periodic.group(2).lower().startswith("month") else (1.0 / interval)
+        if initiating.get("frequency_per_year") is None and re.search(r"\bone\s+(?:dangerous\s+)?(?:high[- ]pressure\s+)?demand\s+(?:for|to)\s+(?:the\s+)?(?:purpose|purposes)\s+of\s+(?:this\s+)?calculation\b", source_text, re.IGNORECASE):
+            initiating["frequency_per_year"] = 1.0
+            initiating["frequency_basis"] = "single_demand"
+            if not isinstance(result.get("assumptions"), list):
+                result["assumptions"] = []
+            result["assumptions"].append("A single initiating demand is used; report the result as probability per demand, not an annual frequency.")
 
     functions = result.get("safety_functions")
     if not isinstance(functions, list):
@@ -224,8 +361,14 @@ def normalize_extraction(result: dict[str, Any], source_text: str) -> dict[str, 
         function.setdefault("id", f"function_{index}")
         function.setdefault("order", index)
     result["safety_functions"] = functions
+    functions = _clean_duplicate_function_rows(result, functions)
+    _add_explicit_operator_notice(functions, source_text)
+    for index, function in enumerate(functions, start=1):
+        function["order"] = index
+    result["safety_functions"] = functions
     if not isinstance(result.get("assumptions"), list):
         result["assumptions"] = []
+    result["assumptions"] = [item for item in result["assumptions"] if isinstance(item, str) and item.strip()]
     if not isinstance(result.get("uncertainties"), list):
         result["uncertainties"] = []
     outcomes = result.get("outcomes") if isinstance(result.get("outcomes"), list) else []
@@ -272,6 +415,7 @@ def normalize_extraction(result: dict[str, Any], source_text: str) -> dict[str, 
                     rule["outcome"] = consequence
 
     _apply_explicit_if_clauses(functions, source_text)
+    _repair_terminal_rules(result, functions, source_text)
 
     alternate_keys = ("pfd", "failure_probability", "failure_probability_per_demand", "probability_of_failure_on_demand", "failure_rate_on_demand")
     for function in functions:
@@ -305,12 +449,12 @@ def normalize_extraction(result: dict[str, Any], source_text: str) -> dict[str, 
             if isinstance(rule.get("when"), list):
                 rule["when"] = [condition for condition in rule["when"] if not isinstance(condition, dict) or condition.get("function_id") not in removed_ids]
 
-    # Do not block calculation on a model-generated PFD uncertainty when every
-    # protection function has an explicit numeric PFD in the source.
+    # Do not block calculation on model-generated probability/ability warnings
+    # when every protection function has an explicit numeric PFD in the source.
     if explicit_values and len(explicit_values) == len(functions):
         result["uncertainties"] = [
             item for item in result["uncertainties"]
-            if not (isinstance(item, str) and re.search(r"\bpfd\b|probability of failure", item, re.IGNORECASE))
+            if not (isinstance(item, str) and re.search(r"\bpfd\b|probability of failure|missing data.*(?:probability|ability)|(?:ability|capability) to (?:notice|recognize|restore|reestablish|shut down)", item, re.IGNORECASE))
         ]
 
     for index, function in enumerate(functions, start=1):
@@ -345,6 +489,7 @@ def normalize_extraction(result: dict[str, Any], source_text: str) -> dict[str, 
     # remain reviewable uncertainties.
     ordered_functions = sorted(functions, key=lambda item: item.get("order", 0))
     earlier_ids: set[str] = set()
+    stale_branch_warnings: set[str] = set()
     for index, function in enumerate(ordered_functions):
         clauses = function.get("applies_when", [])
         if not clauses:
@@ -364,7 +509,38 @@ def normalize_extraction(result: dict[str, Any], source_text: str) -> dict[str, 
             function["applies_when"] = valid_clauses
             if invalid_reference:
                 result["uncertainties"].append(f"Review branch applicability for {function['name']}; one or more conditions did not reference an earlier function.")
+            elif valid_clauses:
+                stale_branch_warnings.add(function["name"].casefold())
         earlier_ids.add(function["id"])
+
+    if stale_branch_warnings:
+        result["uncertainties"] = [
+            item for item in result["uncertainties"]
+            if not (isinstance(item, str) and "branch applicability" in item.casefold() and any(name in item.casefold() for name in stale_branch_warnings))
+        ]
+
+    # If a model made a terminal failure depend on an earlier layer's success,
+    # the stated unsafe combination could never occur. Such an unstated bypass
+    # is a common local-model mistake (for example, a backup shutdown skipped
+    # whenever the operator fails). The explicit terminal rule takes priority.
+    classification = result.get("classification")
+    rules = classification.get("unsafe_branch_rules", []) if isinstance(classification, dict) else []
+    for rule in rules if isinstance(rules, list) else []:
+        if not isinstance(rule, dict):
+            continue
+        required_failures = set(rule.get("all_failed_functions", []))
+        for function in functions:
+            if function.get("id") not in required_failures:
+                continue
+            clauses = function.get("applies_when", [])
+            conflicts = any(
+                condition.get("function_id") in required_failures and condition.get("state") == "success"
+                for clause in clauses for condition in clause
+                if isinstance(condition, dict)
+            ) if isinstance(clauses, list) else False
+            if conflicts:
+                function["applies_when"] = []
+                result["assumptions"].append(f"{function['name']} is treated as applicable on the explicitly stated unsafe failure branch.")
     if not isinstance(result.get("classification"), dict):
         result["classification"] = {}
     result["classification"].setdefault("unsafe_branch_rules", [])

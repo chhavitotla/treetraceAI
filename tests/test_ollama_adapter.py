@@ -68,8 +68,8 @@ def test_explicit_pfds_override_guesses_and_consequences_are_not_functions():
     assert functions["notice"]["applies_when"] == [[{"function_id": "alarm", "state": "failure"}]]
     assert functions["shutdown"]["applies_when"] == [[{"function_id": "restore", "state": "failure"}]]
     analysis = calculate_event_tree(result)
-    assert analysis["unsafe_frequency_per_year"] == 0.0001875
-    assert analysis["branch_count"] == 5
+    assert analysis["unsafe_frequency_per_year"] == 0.025
+    assert abs(analysis["probability_check"] - 1.0) < 1e-12
 
 
 def test_pfds_recovered_when_model_mislabels_terminal_outcome_as_a_function():

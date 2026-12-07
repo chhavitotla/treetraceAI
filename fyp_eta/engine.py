@@ -95,6 +95,7 @@ def calculate_event_tree(scenario: dict[str, Any]) -> dict[str, Any]:
         })
 
     unsafe_frequency = sum(branch["frequency_per_year"] for branch in branches if branch["unsafe"])
+    unsafe_probability = sum(branch["probability"] for branch in branches if branch["unsafe"])
     safe_frequency = sum(branch["frequency_per_year"] for branch in branches if not branch["unsafe"])
     return {
         "initiating_event": scenario["initiating_event"],
@@ -102,6 +103,8 @@ def calculate_event_tree(scenario: dict[str, Any]) -> dict[str, Any]:
         "steps": steps,
         "branches": branches,
         "unsafe_frequency_per_year": unsafe_frequency,
+        "unsafe_probability_per_demand": unsafe_probability,
+        "frequency_basis": scenario["initiating_event"].get("frequency_basis", "per_year"),
         "safe_frequency_per_year": safe_frequency,
         "probability_check": sum(branch["probability"] for branch in branches),
         "assumptions": scenario.get("assumptions", []),
